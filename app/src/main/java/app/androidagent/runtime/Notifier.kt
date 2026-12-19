@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.drawable.Icon
+import android.os.Build
 import app.androidagent.MainActivity
 import app.androidagent.R
 import app.androidagent.confirm.ConfirmRequest
@@ -24,7 +25,7 @@ object Notifier {
     const val PROGRESS_ID = 10
     private const val RESULT_ID = 11
     private const val UNLOCK_ID = 12
-    private const val CONFIRM_BASE = 1000
+    private const val CONFIRM_ID = 1000
 
     private const val CH_PROGRESS = "agent_progress"
     private const val CH_RESULT = "agent_result"
@@ -45,15 +46,15 @@ object Notifier {
 
     /** Whether notifications can reach the user; [ask]: the "Needs your OK" channel specifically. */
     fun canNotify(context: Context, ask: Boolean = false): Boolean {
-        if (context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return false
+        if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return false
         val nm = channels(context)
         if (!nm.areNotificationsEnabled()) return false
-        return !ask || nm.getNotificationChannel(CH_ASK)?.importance != NotificationManager.IMPORTANCE_NONE
+        return !ask || (nm.getNotificationChannel(CH_ASK)?.importance ?: NotificationManager.IMPORTANCE_NONE) > NotificationManager.IMPORTANCE_NONE
     }
 
-    fun show(context: Context, id: Int, n: Notification) {
-        if (context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
-        channels(context).notify(id, n)
+    fun show(context: Context, id: Int, n: Notification, tag: String? = null) {
+        if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
+        channels(context).notify(tag, id, n)
     }
 
     private fun openApp(context: Context, requestCode: Int = 0): PendingIntent = PendingIntent.getActivity(context, requestCode,
@@ -64,10 +65,12 @@ object Notifier {
             Intent(context, NotificationActionReceiver::class.java).setAction(action).apply(extras),
             (if (mutable) PendingIntent.FLAG_MUTABLE else PendingIntent.FLAG_IMMUTABLE) or PendingIntent.FLAG_UPDATE_CURRENT)
 
+    fun stopAction(context: Context, id: String): Notification.Action =
+        Notification.Action.Builder(null, "Stop",
+            broadcast(context, NotificationActionReceiver.ACTION_STOP, 1) { identifier = id }).build()
+
     fun progress(context: Context, request: String, status: String): Notification {
         channels(context)
-        val stop = PendingIntent.getService(context, 1, Intent(context, AgentService::class.java).setAction(AgentService.ACTION_STOP),
-            PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(context, CH_PROGRESS)
             .setSmallIcon(R.drawable.ic_launcher)
             .setContentTitle(request.ifBlank { "Working" }.take(80))
@@ -75,7 +78,7 @@ object Notifier {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openApp(context))
-            .addAction(Notification.Action.Builder(null, "Stop", stop).build())
+            .apply { AgentRuntime.get(context).runId?.let { addAction(stopAction(context, it)) } }
             .build()
     }
 
@@ -85,7 +88,8 @@ object Notifier {
         val reply = Notification.Action.Builder(
             Icon.createWithResource(context, R.drawable.ic_launcher), "Reply",
             broadcast(context, NotificationActionReceiver.ACTION_REPLY, 2, mutable = true),
-        ).addRemoteInput(RemoteInput.Builder(KEY_REPLY).setLabel("Reply to Android Agent").build()).build()
+        ).setAuthenticationRequired(true)
+            .addRemoteInput(RemoteInput.Builder(KEY_REPLY).setLabel("Reply to Android Agent").build()).build()
         val question = answer.trimEnd().endsWith("?")
         show(context, RESULT_ID, Notification.Builder(context, if (question) CH_ASK else CH_RESULT)
             .setSmallIcon(R.drawable.ic_launcher)
@@ -100,15 +104,15 @@ object Notifier {
     }
 
     /** Approve or cancel. Approving from the lock screen needs the user's fingerprint or PIN. */
-    fun confirm(context: Context, id: Int, request: ConfirmRequest) {
+    fun confirm(context: Context, id: String, request: ConfirmRequest) {
         val approve = Notification.Action.Builder(null, request.action,
-            broadcast(context, NotificationActionReceiver.ACTION_APPROVE, CONFIRM_BASE + id * 2) { putExtra(NotificationActionReceiver.EXTRA_ID, id) })
+            broadcast(context, NotificationActionReceiver.ACTION_APPROVE, CONFIRM_ID) { identifier = id })
             .setAuthenticationRequired(true)
             .build()
         val cancel = Notification.Action.Builder(null, "Cancel",
-            broadcast(context, NotificationActionReceiver.ACTION_DECLINE, CONFIRM_BASE + id * 2 + 1) { putExtra(NotificationActionReceiver.EXTRA_ID, id) })
+            broadcast(context, NotificationActionReceiver.ACTION_DECLINE, CONFIRM_ID) { identifier = id })
             .build()
-        show(context, CONFIRM_BASE + id, Notification.Builder(context, CH_ASK)
+        show(context, CONFIRM_ID, Notification.Builder(context, CH_ASK)
             .setSmallIcon(R.drawable.ic_launcher)
             .setContentTitle(request.title)
             .setContentText(request.details)
@@ -118,10 +122,10 @@ object Notifier {
             .setContentIntent(openApp(context, 4))
             .addAction(cancel)
             .addAction(approve)
-            .build())
+            .build(), tag = id)
     }
 
-    fun cancelConfirm(context: Context, id: Int) = cancel(context, CONFIRM_BASE + id)
+    fun cancelConfirm(context: Context, id: String) = context.getSystemService(NotificationManager::class.java).cancel(id, CONFIRM_ID)
 
     /** A screen step is waiting: the phone is locked. */
     fun unlock(context: Context, request: String?) {

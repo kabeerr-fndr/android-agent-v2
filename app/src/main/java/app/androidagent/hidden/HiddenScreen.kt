@@ -6,11 +6,13 @@ import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.os.Build
 import android.os.IBinder
 import android.view.Surface
 import rikka.shizuku.Shizuku
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Experimental: runs apps on a hidden virtual display, using Shizuku for adb shell permissions, so the agent
@@ -30,8 +32,9 @@ class HiddenScreen(private val context: Context) {
 
     val running: Boolean get() = try { Shizuku.pingBinder() } catch (_: Throwable) { false }
 
-    val permitted: Boolean get() = running && !Shizuku.isPreV11() &&
-        Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+    val permitted: Boolean get() = try {
+        running && !Shizuku.isPreV11() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+    } catch (_: Exception) { false }
 
     fun version(): Int = try { Shizuku.getVersion() } catch (_: Throwable) { -1 }
 
@@ -89,7 +92,10 @@ class HiddenScreen(private val context: Context) {
         const val REQUEST_CODE = 41
         private const val SERVICE_VERSION = 1
 
-        // VirtualDisplay flags. Values from the platform; several are hidden from the public SDK.
+        // Both clients bind the same Shizuku service. One unbind would tear down the other's display.
+        internal val inUse = AtomicBoolean(false)
+
+        // DisplayManager.VIRTUAL_DISPLAY_FLAG_* (Android 16), not the different Display.FLAG_* bits.
         const val FLAG_PUBLIC = 1
         const val FLAG_OWN_CONTENT_ONLY = 1 shl 3
         const val FLAG_SUPPORTS_TOUCH = 1 shl 6
@@ -97,7 +103,15 @@ class HiddenScreen(private val context: Context) {
         const val FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 shl 8
         const val FLAG_TRUSTED = 1 shl 10
         const val FLAG_OWN_DISPLAY_GROUP = 1 shl 11
-        const val FLAG_ALWAYS_UNLOCKED = 1 shl 12
         const val FLAG_TOUCH_FEEDBACK_DISABLED = 1 shl 13
+        private const val FLAG_OWN_FOCUS = 1 shl 14
+        private const val FLAG_STEAL_TOP_FOCUS_DISABLED = 1 shl 16
+
+        const val BASE_FLAGS = FLAG_PUBLIC or FLAG_OWN_CONTENT_ONLY or FLAG_SUPPORTS_TOUCH or
+            FLAG_ROTATES_WITH_CONTENT or FLAG_DESTROY_CONTENT_ON_REMOVAL
+
+        // Separate focus on Android 14+. Leave keyguard policy entirely up to Android.
+        val isolatedFlags = BASE_FLAGS or FLAG_TRUSTED or FLAG_OWN_DISPLAY_GROUP or FLAG_TOUCH_FEEDBACK_DISABLED or
+            (if (Build.VERSION.SDK_INT >= 34) FLAG_OWN_FOCUS or FLAG_STEAL_TOP_FOCUS_DISABLED else 0)
     }
 }

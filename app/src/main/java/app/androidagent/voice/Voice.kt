@@ -73,33 +73,46 @@ class Voice(private val context: Context) {
             listenWhisper(listener, null)
             return
         }
+        try {
+            listenAndroid(listener, preferOnDevice)
+        } catch (_: RuntimeException) {
+            stopListening()
+            listener.onListenError("Couldn't start speech recognition.")
+        }
+    }
+
+    private fun listenAndroid(listener: Listener, preferOnDevice: Boolean) {
         val onDevice = preferOnDevice && SpeechRecognizer.isOnDeviceRecognitionAvailable(context)
         triedOnDevice = onDevice
         val r = if (onDevice) SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
         else systemRecognizer()?.let { SpeechRecognizer.createSpeechRecognizer(context, it) }
             ?: SpeechRecognizer.createSpeechRecognizer(context)
         recognizer = r
+        listening = true
         r.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) { listening = true }
+            override fun onReadyForSpeech(params: Bundle?) = Unit
             override fun onBeginningOfSpeech() = Unit
-            override fun onRmsChanged(rmsdB: Float) = listener.onLevel(rmsdB)
+            override fun onRmsChanged(rmsdB: Float) { if (recognizer === r) listener.onLevel(rmsdB) }
             override fun onBufferReceived(buffer: ByteArray?) = Unit
             override fun onEndOfSpeech() = Unit
             override fun onEvent(eventType: Int, params: Bundle?) = Unit
 
             override fun onPartialResults(partialResults: Bundle?) {
+                if (recognizer !== r) return
                 partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()
                     ?.takeIf { it.isNotBlank() }?.let(listener::onPartial)
             }
 
             override fun onResults(results: Bundle?) {
-                listening = false
+                if (recognizer !== r) return
+                stopListening()
                 val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull().orEmpty()
                 if (text.isBlank()) listener.onListenError("I didn't catch that.") else listener.onFinal(text)
             }
 
             override fun onError(error: Int) {
-                listening = false
+                if (recognizer !== r) return
+                stopListening()
                 val modelMissing = error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
                     error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
                     error == SpeechRecognizer.ERROR_CANNOT_LISTEN_TO_DOWNLOAD_EVENTS
@@ -128,12 +141,18 @@ class Voice(private val context: Context) {
     /** Records with [Mic] and transcribes with Whisper. [startedMic] continues a recording that's already running. */
     private fun listenWhisper(listener: Listener, startedMic: Mic?) {
         listening = true
+        val session = listenSession
         val m = startedMic ?: Mic(object : Mic.Listener {
-            override fun onLevel(db: Float) = listener.onLevel(db)
-            override fun onSpeechStart() = listener.onPartial("…")
-            override fun onUtterance(samples: FloatArray) = transcribe(samples, listener)
-            override fun onNoSpeech() { listening = false; mic = null; listener.onListenError("I didn't catch that.") }
-            override fun onMicError(message: String) { listening = false; mic = null; listener.onListenError(message) }
+            override fun onLevel(db: Float) { if (session == listenSession) listener.onLevel(db) }
+            override fun onSpeechStart() { if (session == listenSession) listener.onPartial("…") }
+            override fun onUtterance(samples: FloatArray) { if (session == listenSession) transcribe(samples, listener) }
+            override fun onNoSpeech() = onMicError("I didn't catch that.")
+            override fun onMicError(message: String) {
+                if (session != listenSession) return
+                listening = false
+                mic = null
+                listener.onListenError(message)
+            }
         })
         mic = m
         if (startedMic == null) m.start()
@@ -168,7 +187,7 @@ class Voice(private val context: Context) {
     private fun systemRecognizer(): ComponentName? {
         val services = context.packageManager.queryIntentServices(Intent(RecognitionService.SERVICE_INTERFACE), 0)
             .map { it.serviceInfo }
-            .filter { it.packageName != context.packageName }
+            .filter { it.packageName != context.packageName && it.name != app.androidagent.assist.AssistRecognitionService::class.java.name }
         val preferred = services.firstOrNull { it.packageName.startsWith("com.google.android") } ?: services.firstOrNull()
         return preferred?.let { ComponentName(it.packageName, it.name) }
     }
@@ -178,11 +197,10 @@ class Voice(private val context: Context) {
         listenSession++
         mic?.cancel()
         mic = null
-        recognizer?.run {
-            cancel()
-            destroy()
-        }
+        val old = recognizer
         recognizer = null
+        old?.cancel()
+        old?.destroy()
     }
 
     /**
@@ -260,7 +278,7 @@ class Voice(private val context: Context) {
 
     fun shutdown() {
         stopListening()
-        stopMonitor()
+        stopSpeaking()
         tts?.shutdown()
         tts = null
     }

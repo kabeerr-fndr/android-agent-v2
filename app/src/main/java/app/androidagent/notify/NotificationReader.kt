@@ -6,7 +6,9 @@ import android.content.Intent
 import android.os.Bundle
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import app.androidagent.store.ActionStatus
 import app.androidagent.store.Store
+import app.androidagent.tools.ToolResult
 
 /**
  * Reads incoming notifications (messages from WhatsApp, SMS, Slack and other apps) into the on-device store,
@@ -57,20 +59,26 @@ class NotificationReader : NotificationListenerService() {
         return if (sender.isNullOrBlank()) body else "$sender: $body"
     }
 
-    /** Replies to an active notification. Returns null on success or an error. */
-    fun reply(key: String, message: String): String? {
-        val sbn = activeNotifications?.firstOrNull { it.key == key }
-            ?: return "That notification is no longer showing, so it can't be replied to. Open the app instead."
-        val action = replyAction(sbn.notification) ?: return "That notification has no reply button."
-        val inputs = action.remoteInputs ?: return "That notification has no reply field."
+    /** Bind a generic reply to the notification the user reviewed, not a new post reusing its key. */
+    fun reply(row: Store.NotificationRow, message: String): ToolResult {
+        val sbn = activeNotifications?.singleOrNull {
+            it.key == row.key && it.packageName == row.pkg && it.postTime == row.postedAt
+        } ?: return ToolResult(ActionStatus.FAILED, "That notification changed or disappeared. Nothing was sent.")
+        return reply(sbn.notification, message)
+    }
+
+    private fun reply(notification: Notification, message: String): ToolResult {
+        val action = replyAction(notification)
+            ?: return ToolResult(ActionStatus.FAILED, "That notification has no reply button.")
+        val inputs = action.remoteInputs.filter { it.allowFreeFormInput }.toTypedArray()
         val intent = Intent()
         val results = Bundle().apply { inputs.forEach { putCharSequence(it.resultKey, message) } }
         RemoteInput.addResultsToIntent(inputs, intent, results)
         return try {
             action.actionIntent.send(this, 0, intent)
-            null
-        } catch (e: Exception) {
-            "Reply failed: ${e.message}"
+            ToolResult(ActionStatus.DISPATCHED, "Submitted through the notification. Delivery unconfirmed.")
+        } catch (_: Exception) {
+            ToolResult(ActionStatus.DISPATCHED, "Reply attempted. Check the chat before trying again.")
         }
     }
 
@@ -81,25 +89,25 @@ class NotificationReader : NotificationListenerService() {
         emptySet()
     }
 
-    /**
-     * Finds a showing, replyable notification from [app] whose conversation title matches [name], for replying
-     * in the background instead of opening the app.
-     */
-    fun findReplyable(packages: Set<String>, name: String): String? {
+    /** Null means no action was attempted. Never look the match up again by a reusable key. */
+    fun replyToWhatsApp(pkg: String, name: String, digits: String, text: String, cancelled: () -> Boolean): ToolResult? {
         val q = name.trim().lowercase().takeIf { it.length >= 2 } ?: return null
-        return try {
+        val match = try {
             // Exact title only, and only when exactly one chat matches: "Ann" must never reply to "Joanna".
             val matches = activeNotifications?.filter { sbn ->
-                if (sbn.packageName !in packages || replyAction(sbn.notification) == null) return@filter false
+                if (sbn.packageName != pkg || replyAction(sbn.notification) == null) return@filter false
+                if (sbn.notification.shortcutId != "$digits@s.whatsapp.net") return@filter false
                 val e = sbn.notification.extras
                 val title = (e.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE) ?: e.getCharSequence(Notification.EXTRA_TITLE))
                     ?.toString()?.trim()?.lowercase().orEmpty()
                 title == q
             }.orEmpty()
-            matches.singleOrNull()?.key
+            matches.singleOrNull()
         } catch (_: Exception) {
             null
-        }
+        } ?: return null
+        if (cancelled()) return ToolResult(ActionStatus.DECLINED, "Stopped.")
+        return reply(match.notification, text)
     }
 
     private fun replyAction(n: Notification): Notification.Action? =

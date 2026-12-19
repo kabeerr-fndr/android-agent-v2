@@ -1,8 +1,17 @@
-# Android Agent — architecture and research
+# Android Agent V2
 
-Private planning repository for an AI-native Android assistant. Working name: Android Agent (not a final product name).
+The V2 debug build adds two voice commands: **“Call Aditya”** for a regular phone call and **“WhatsApp Aditya saying I'm on my way”** for a message. Both ask for approval. These phrases work without signing in.
 
-**Status:** research and architecture, not implemented or integration-tested. Consolidated 4 December 2026. Historical findings are preserved as candidates, not current vendor guarantees.
+**Device testing needed:** Shizuku creates a virtual display and Android Accessibility controls WhatsApp on that display. The experiment is whether WhatsApp can send without an incoming notification or taking over the main screen. Android may block it, particularly when locked. See the [phone test guide](docs/whatsapp-background-acceptance.md) for setup, controls and pass criteria.
+
+With the [build prerequisites](#build) installed, build the side-by-side test package (`app.androidagent.v2`):
+
+```bash
+./gradlew :app:testDebugUnitTest :app:assembleDebug :app:lintDebug
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+```
+
+The architecture notes and V1 instructions below describe the original project. Use the debug build above for V2 testing.
 
 ## Objective
 

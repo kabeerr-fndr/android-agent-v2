@@ -7,29 +7,30 @@ import android.content.Intent
 import app.androidagent.confirm.ConfirmHost
 import app.androidagent.confirm.ConfirmRequest
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.UUID
 
 /** Handles taps on notification buttons: approve or cancel a confirmation, or reply to the agent. */
 class NotificationActionReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
+            ACTION_STOP -> AgentRuntime.get(context).stop(intent.identifier)
             ACTION_APPROVE, ACTION_DECLINE -> {
-                val id = intent.getIntExtra(EXTRA_ID, -1)
+                val id = intent.identifier ?: return
                 Notifier.cancelConfirm(context, id)
                 val answer = pending.remove(id)
                 if (answer != null) answer(intent.action == ACTION_APPROVE)
                 else if (intent.action == ACTION_APPROVE) {
-                    Notifier.result(context, "Expired", "That request had already stopped, so nothing was done. Ask again if you still want it.")
+                    Notifier.result(context, "Expired", "That approval is no longer pending. Check the request status.")
                 }
             }
             ACTION_REPLY -> {
                 val text = RemoteInput.getResultsFromIntent(intent)?.getCharSequence(Notifier.KEY_REPLY)?.toString()?.trim()
                 if (text.isNullOrEmpty()) return
                 val runtime = AgentRuntime.get(context)
-                if (!runtime.submit(text)) {
+                if (runtime.busy) {
                     Notifier.result(context, text, "I'm still working on the last request. Try again in a moment.")
-                } else {
+                } else if (runtime.submit(text)) {
                     // Swap the answer notification for progress, so the reply box stops spinning.
                     Notifier.show(context, Notifier.PROGRESS_ID, Notifier.progress(context, text, "Thinking"))
                 }
@@ -41,10 +42,9 @@ class NotificationActionReceiver : BroadcastReceiver() {
         const val ACTION_APPROVE = "app.androidagent.APPROVE"
         const val ACTION_DECLINE = "app.androidagent.DECLINE"
         const val ACTION_REPLY = "app.androidagent.REPLY"
-        const val EXTRA_ID = "id"
+        const val ACTION_STOP = "app.androidagent.STOP"
 
-        internal val pending = ConcurrentHashMap<Int, (Boolean) -> Unit>()
-        internal val ids = AtomicInteger(1)
+        internal val pending = ConcurrentHashMap<String, (Boolean) -> Unit>()
     }
 }
 
@@ -54,12 +54,13 @@ class NotificationConfirmHost(private val context: Context) : ConfirmHost {
     override val available: Boolean get() = Notifier.canNotify(context, ask = true)
 
     override fun show(request: ConfirmRequest, answer: (Boolean) -> Unit, dismiss: ConfirmHost.Handle) {
-        val id = NotificationActionReceiver.ids.getAndIncrement()
+        // Intent identity must not repeat when an old notification outlives the process.
+        val id = UUID.randomUUID().toString()
         NotificationActionReceiver.pending[id] = answer
-        Notifier.confirm(context, id, request)
         dismiss.onDismiss = {
             NotificationActionReceiver.pending.remove(id)
             Notifier.cancelConfirm(context, id)
         }
+        Notifier.confirm(context, id, request)
     }
 }

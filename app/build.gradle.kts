@@ -51,6 +51,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            // Install the V2 test build alongside the original release.
+            applicationIdSuffix = ".v2"
+            versionNameSuffix = "-v2-test"
+        }
         release {
             isMinifyEnabled = false
             if (keystoreProps.isNotEmpty()) signingConfig = signingConfigs.getByName("release")
@@ -71,4 +76,5 @@ dependencies {
     // Shizuku (MIT): runs the hidden-screen experiment with adb shell permissions, after the user enables it.
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
+    testImplementation("junit:junit:4.13.2")
 }

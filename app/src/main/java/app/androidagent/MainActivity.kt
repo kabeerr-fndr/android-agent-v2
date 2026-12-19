@@ -30,10 +30,12 @@ import app.androidagent.confirm.ConfirmRequest
 import app.androidagent.confirm.ConfirmVoice
 import app.androidagent.confirm.Confirmations
 import app.androidagent.agent.Agent
+import app.androidagent.agent.DirectCommand
 import app.androidagent.auth.ChatGptAuth
 import app.androidagent.llm.ResponsesClient
 import app.androidagent.notify.NotificationReader
 import app.androidagent.runtime.AgentRuntime
+import app.androidagent.runtime.Notifier
 import app.androidagent.store.Store
 import app.androidagent.voice.Voice
 import app.androidagent.voice.VoiceSessionService
@@ -55,6 +57,7 @@ class MainActivity : Activity() {
     private lateinit var scroll: ScrollView
     private lateinit var input: EditText
     private lateinit var micButton: Button
+    private lateinit var backgroundButton: Button
     private lateinit var stopButton: Button
     private lateinit var statusView: TextView
 
@@ -64,6 +67,12 @@ class MainActivity : Activity() {
 
     /** Mirrors runs from anywhere (this screen, a notification reply, the widget) into the transcript. */
     private val observer = object : AgentRuntime.Observer {
+        override fun onVoiceSessionEnded(message: String) {
+            if (busy) return
+            finishRun()
+            setStatus(message)
+        }
+
         override fun onStart(request: String, fromVoice: Boolean) {
             if (request != localRequest) addBubble(request, fromUser = true)
             localRequest = null
@@ -79,7 +88,7 @@ class MainActivity : Activity() {
             finishRun()
             addBubble(text)
             taskId?.let { addFeedback(it) }
-            if (fromVoice && voiceTurn) speakAnswer(text) else endVoiceSession()
+            if (fromVoice && voiceTurn && runtime.userLooking() && !agent.cancelled) speakAnswer(text) else endVoiceSession()
         }
 
         override fun onError(taskId: String?, text: String) {
@@ -121,6 +130,7 @@ class MainActivity : Activity() {
         }
 
         private fun listenForAnswer(heard: (Boolean) -> Unit, triesLeft: Int) {
+            if (!runtime.userLooking()) return
             voice.listen(object : Voice.Listener {
                 override fun onPartial(text: String) = Unit
                 override fun onFinal(text: String) {
@@ -160,7 +170,7 @@ class MainActivity : Activity() {
         runtime.addObserver(observer)
         if (runtime.busy) showBusy()
         requestBasicPermissions()
-        handleIntent(intent)
+        if (savedInstanceState == null) handleIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -189,14 +199,14 @@ class MainActivity : Activity() {
         runtime.removeObserver(observer)
         if (Confirmations.voice === confirmVoice) Confirmations.voice = null
         AgentAccessibilityService.instance?.overlay?.hideStatus()
-        VoiceSessionService.stop(this)
+        if (voiceTurn) VoiceSessionService.stop(this)
         voice.shutdown()
         super.onDestroy()
     }
 
     private fun handleIntent(intent: Intent?) {
         val wantsListen = intent?.getBooleanExtra(EXTRA_LISTEN, false) == true || intent?.action == Intent.ACTION_ASSIST
-        if (wantsListen && auth.isSignedIn) micButton.post { startListening() }
+        if (wantsListen) micButton.post { if (visible && runtime.userLooking()) startListening() }
     }
 
     // --- UI ---
@@ -248,11 +258,11 @@ class MainActivity : Activity() {
             nav.addView(it, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 .apply { marginEnd = dp(8) })
         }
+        navButton("Settings") { showSettings() }
         navButton("Reliability") { startActivity(Intent(this, StatsActivity::class.java)) }
         navButton("Connectors") { startActivity(Intent(this, ConnectorsActivity::class.java)) }
         navButton("Memory") { startActivity(Intent(this, MemoryActivity::class.java)) }
         navButton("New chat") { agent.reset(); transcript.removeAllViews(); addBubble("New conversation.", system = true) }
-        navButton("Settings") { showSettings() }
         root.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(nav) },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
 
@@ -261,11 +271,14 @@ class MainActivity : Activity() {
             background = pill(Color.parseColor("#F4F4F4"), 16)
             setPadding(dp(14), dp(12), dp(14), dp(12))
         }
-        root.addView(setupBox, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            .apply { topMargin = dp(12) })
-
         transcript = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        scroll = ScrollView(this).apply { addView(transcript) }
+        // Optional setup must not push the microphone off a small screen on first launch.
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(setupBox)
+            addView(transcript)
+        }
+        scroll = ScrollView(this).apply { addView(content) }
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(8) })
 
         statusView = TextView(this).apply {
@@ -301,7 +314,10 @@ class MainActivity : Activity() {
             minHeight = dp(64)
         }
         stopButton = button("Stop") { stopEverything() }.apply { visibility = View.GONE }
+        backgroundButton = button("Background mic") { offerBackgroundVoice() }
         controls.addView(micButton, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        controls.addView(backgroundButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            .apply { marginStart = dp(8) })
         controls.addView(stopButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             .apply { marginStart = dp(8) })
         root.addView(controls, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -324,7 +340,8 @@ class MainActivity : Activity() {
                     .apply { topMargin = dp(6); bottomMargin = dp(10) })
         }
         if (!auth.isSignedIn) {
-            row("Sign in with your ChatGPT Plus or Pro account. Requests use your plan, not API billing.",
+            row("Without signing in, try “Call Aditya” or “WhatsApp Aditya saying I'm on my way”. " +
+                "For other requests, sign in with ChatGPT Plus or Pro.",
                 "Sign in with ChatGPT") { signIn() }
             setupBox.addView(button("Use an OpenAI API key instead") { askApiKey() })
         }
@@ -412,12 +429,35 @@ class MainActivity : Activity() {
 
     // --- actions ---
 
+    private fun offerBackgroundVoice() {
+        if (busy || voiceTurn) return
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2)
+            return
+        }
+        if (!Notifier.canNotify(this, ask = true)) {
+            setStatus("Enable notifications including “Needs your OK” for background voice.")
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("One background command")
+            .setMessage("After Start, switch apps or lock within 30 seconds. Say “Call [name]” or “WhatsApp [name] saying [message]” as soon as you switch. " +
+                "Use the notification to stop, approve or cancel. Approval requires an unlocked phone.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Start") { _, _ ->
+                if (visible && !busy && !voiceTurn && runtime.userLooking()) {
+                    if (runtime.startBackgroundVoice()) showBusy() else setStatus("Couldn't start background voice.")
+                }
+            }
+            .show()
+    }
+
     private fun stopEverything() {
         runtime.stop()
         voice.stopSpeaking()
         voice.stopListening()
+        if (voiceTurn) VoiceSessionService.stop(this)
         voiceTurn = false
-        VoiceSessionService.stop(this)
         AgentAccessibilityService.instance?.overlay?.hideStatus()
         setStatus("Stopping")
     }
@@ -597,7 +637,7 @@ class MainActivity : Activity() {
             }
             voice.listening && voice.usingWhisper -> {
                 // Tap while talking: stop recording now and transcribe.
-                if (!voice.finishListening()) { voice.stopListening(); idleMic() }
+                if (!voice.finishListening()) { voice.stopListening(); idleMic(); endVoiceSession() }
             }
             voice.listening -> {
                 voice.stopListening()
@@ -639,13 +679,14 @@ class MainActivity : Activity() {
 
     private fun startListening(auto: Boolean = false) {
         if (busy) return
-        if (!auth.isSignedIn) { setStatus("Sign in first."); return }
+        if (!runtime.userLooking()) { endVoiceSession(); return }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2)
             return
         }
         voice.stopSpeaking()
         voiceTurn = true
+        backgroundButton.visibility = View.GONE
         if (visible) VoiceSessionService.start(this)
         micButton.text = if (voice.usingWhisper) "Listening... tap when done" else "Listening... tap to cancel"
         setStatus(if (auto) "Listening for a follow-up" else "Listening")
@@ -655,6 +696,8 @@ class MainActivity : Activity() {
     /** Ends the voice conversation: releases the background microphone. */
     private fun endVoiceSession() {
         if (busy) return
+        backgroundButton.visibility = View.VISIBLE
+        if (!voiceTurn) return
         voiceTurn = false
         VoiceSessionService.stop(this)
     }
@@ -679,25 +722,34 @@ class MainActivity : Activity() {
 
     private fun submitTyped() {
         val text = input.text.toString().trim()
-        if (text.isEmpty()) return
+        if (busy || text.isEmpty()) return
+        voice.stopSpeaking()
+        voice.stopListening()
+        idleMic()
+        endVoiceSession()
         input.setText("")
-        voiceTurn = false
         submit(text, bubbleShown = false, fromVoice = false)
     }
 
     private fun submit(text: String, bubbleShown: Boolean, fromVoice: Boolean) {
         if (busy) return
-        if (!auth.isSignedIn) { setStatus("Sign in first."); return }
+        if (!auth.isSignedIn && DirectCommand.parse(text) == null) {
+            endVoiceSession()
+            setStatus("Sign in for requests other than direct calls and WhatsApp messages.")
+            return
+        }
         if (!bubbleShown) addBubble(text, fromUser = true)
         localRequest = text
         if (!runtime.submit(text, fromVoice)) {
             localRequest = null
+            endVoiceSession()
             setStatus("Still working on the last request.")
         }
     }
 
     private fun showBusy() {
         stopButton.visibility = View.VISIBLE
+        backgroundButton.visibility = View.GONE
         micButton.isEnabled = false
         setStatus(runtime.status.ifBlank { "Thinking" })
     }
@@ -705,6 +757,7 @@ class MainActivity : Activity() {
     private fun finishRun() {
         AgentAccessibilityService.instance?.overlay?.hideStatus()
         stopButton.visibility = View.GONE
+        backgroundButton.visibility = if (voiceTurn) View.GONE else View.VISIBLE
         micButton.isEnabled = true
         setStatus("")
     }
