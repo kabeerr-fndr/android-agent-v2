@@ -5,6 +5,7 @@ import android.app.KeyguardManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -30,6 +31,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.view.accessibility.AccessibilityNodeInfo
 import app.androidagent.a11y.AgentAccessibilityService
+import app.androidagent.tools.normalizePhoneNumber
 import rikka.shizuku.Shizuku
 
 /**
@@ -41,11 +43,20 @@ class HiddenScreenLabActivity : Activity() {
     private lateinit var hidden: HiddenScreen
     private lateinit var log: TextView
     private lateinit var status: TextView
+    private lateinit var grant: Button
+    private var permissionListener: Shizuku.OnRequestPermissionResultListener? = null
+    private lateinit var waitForLock: CheckBox
+    private val prefs by lazy { getSharedPreferences("hidden_screen", MODE_PRIVATE) }
+    private val onPrefChanged = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == "wait_for_lock") waitForLock.isChecked = prefs.getBoolean("wait_for_lock", false)
+    }
     private lateinit var preview: ImageView
     private lateinit var number: EditText
     private lateinit var reallySend: CheckBox
+    private val testMessage = "Android Agent hidden screen test"
     private val report = StringBuilder()
     @Volatile private var running = false
+    @Volatile private var destroyed = false
 
     private val frames = HandlerThread("hidden-frames").apply { start() }
     @Volatile private var lastFrameAt = 0L
@@ -75,18 +86,35 @@ class HiddenScreenLabActivity : Activity() {
         })
         status = TextView(this).apply { textSize = 13f; setTextColor(Color.parseColor("#0B57D0")); setPadding(0, dp(6), 0, dp(6)) }
         col.addView(status)
-        number = EditText(this).apply {
-            hint = "Your WhatsApp number with country code (optional)"
-            inputType = InputType.TYPE_CLASS_PHONE
-        }
-        col.addView(number)
-        reallySend = CheckBox(this).apply { text = "Really send the test message to that number" }
-        col.addView(reallySend)
         fun button(label: String, onClick: () -> Unit) = Button(this).apply {
             text = label
             isAllCaps = false
             setOnClickListener { onClick() }
         }
+        grant = button("Grant Shizuku") { requestGrant() }
+        col.addView(grant)
+        waitForLock = CheckBox(this).apply {
+            text = "Wait for lock on next WhatsApp send"
+            setOnClickListener { prefs.edit().putBoolean("wait_for_lock", isChecked).apply() }
+        }
+        col.addView(waitForLock)
+        col.addView(TextView(this).apply {
+            text = "For the next send through the agent, lock the phone within 15 seconds of approval."
+            textSize = 13f
+            setTextColor(Color.GRAY)
+        })
+        number = EditText(this).apply {
+            hint = "Your WhatsApp number with country code (optional)"
+            inputType = InputType.TYPE_CLASS_PHONE
+        }
+        col.addView(number)
+        reallySend = CheckBox(this).apply { text = "Only send “$testMessage” to the number above instead of running diagnostics" }
+        number.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) { reallySend.isChecked = false }
+            override fun afterTextChanged(s: android.text.Editable?) = Unit
+        })
+        col.addView(reallySend)
         val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         row1.addView(button("Run test") { start(lockDelaySec = 0) })
         row1.addView(button("Run with phone locked") { start(lockDelaySec = 15) })
@@ -115,22 +143,54 @@ class HiddenScreenLabActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        prefs.registerOnSharedPreferenceChangeListener(onPrefChanged)
+        waitForLock.isChecked = prefs.getBoolean("wait_for_lock", false)
         refreshStatus()
     }
 
+    override fun onPause() {
+        prefs.unregisterOnSharedPreferenceChangeListener(onPrefChanged)
+        super.onPause()
+    }
+
     override fun onDestroy() {
-        hidden.unbind()
+        destroyed = true
+        permissionListener?.let { Shizuku.removeRequestPermissionResultListener(it) }
         frames.quitSafely()
         super.onDestroy()
     }
 
     private fun refreshStatus() {
+        grant.isEnabled = hidden.running && !hidden.permitted && permissionListener == null
         status.text = when {
-            !hidden.installed -> "Shizuku isn't installed. Tap Get Shizuku."
+            !hidden.running && !hidden.installed -> "Shizuku isn't installed. Tap Get Shizuku."
             !hidden.running -> "Shizuku is installed but not running. Open Shizuku and start it with Wireless debugging."
-            !hidden.permitted -> "Shizuku is running. The test will ask for its permission."
-            AgentAccessibilityService.instance == null -> "Turn on screen control (Accessibility) for the full test."
+            !hidden.permitted -> "Tap Grant Shizuku to give permission without running any tests."
+            AgentAccessibilityService.instance == null -> "Shizuku granted. Turn on screen control (Accessibility) for the full test."
             else -> "Ready. Shizuku version ${hidden.version()}."
+        }
+    }
+
+    private fun requestGrant() {
+        if (permissionListener != null || !hidden.running || hidden.permitted) { refreshStatus(); return }
+        val listener = object : Shizuku.OnRequestPermissionResultListener {
+            override fun onRequestPermissionResult(requestCode: Int, grantResult: Int) {
+                if (requestCode != HiddenScreen.REQUEST_CODE) return
+                Shizuku.removeRequestPermissionResultListener(this)
+                permissionListener = null
+                refreshStatus()
+                if (grantResult != PackageManager.PERMISSION_GRANTED) status.text = "Shizuku permission denied."
+            }
+        }
+        permissionListener = listener
+        grant.isEnabled = false
+        try {
+            hidden.requestPermission(listener)
+        } catch (_: Exception) {
+            Shizuku.removeRequestPermissionResultListener(listener)
+            permissionListener = null
+            refreshStatus()
+            status.text = "Couldn't request Shizuku permission. Check that Shizuku is running."
         }
     }
 
@@ -141,19 +201,15 @@ class HiddenScreenLabActivity : Activity() {
 
     private fun start(lockDelaySec: Int) {
         if (running) return
-        if (!hidden.running) { refreshStatus(); return }
-        if (!hidden.permitted) {
-            hidden.requestPermission(object : Shizuku.OnRequestPermissionResultListener {
-                override fun onRequestPermissionResult(requestCode: Int, grantResult: Int) {
-                    Shizuku.removeRequestPermissionResultListener(this)
-                    if (grantResult == PackageManager.PERMISSION_GRANTED) start(lockDelaySec) else status.text = "Shizuku permission denied."
-                }
-            })
+        if (!hidden.permitted) { refreshStatus(); return }
+        val send = reallySend.isChecked
+        val num = normalizePhoneNumber(number.text.toString())?.removePrefix("+")
+        if (send && (num == null || num.startsWith("0"))) {
+            number.error = "Enter your full number with country code."
             return
         }
+        reallySend.isChecked = false
         running = true
-        val num = number.text.toString().filter { it.isDigit() }
-        val send = reallySend.isChecked
         report.clear()
         log.text = ""
         Thread({
@@ -165,7 +221,24 @@ class HiddenScreenLabActivity : Activity() {
                     }
                     runOnUiThread { status.text = "Running with the phone locked…" }
                 }
-                runSuite(locked = lockDelaySec > 0, num = num, send = send)
+                if (destroyed) return@Thread
+                if (send) {
+                    val pkg = listOf("com.whatsapp", "com.whatsapp.w4b").firstOrNull {
+                        packageManager.getLaunchIntentForPackage(it) != null
+                    }
+                    if (pkg == null) line("WhatsApp isn't installed.")
+                    else {
+                        val result = HiddenWhatsApp(applicationContext).send(pkg, num!!, null, testMessage, lockDelaySec > 0) { destroyed }
+                        line("${result.status}  ${result.output}")
+                    }
+                } else if (HiddenScreen.inUse.compareAndSet(false, true)) {
+                    try {
+                        runSuite(locked = lockDelaySec > 0)
+                    } finally {
+                        hidden.unbind()
+                        HiddenScreen.inUse.set(false)
+                    }
+                } else line("The hidden screen is busy.")
             } catch (e: Throwable) {
                 line("CRASH ${e.javaClass.simpleName}: ${e.message}")
             } finally {
@@ -200,7 +273,9 @@ class HiddenScreenLabActivity : Activity() {
     }
 
     private fun mainScreenPackage(): String =
-        AgentAccessibilityService.instance?.rootOnDisplay(Display.DEFAULT_DISPLAY)?.packageName?.toString() ?: "unknown"
+        AgentAccessibilityService.instance?.windowsOnAllDisplays?.get(Display.DEFAULT_DISPLAY)
+            ?.firstOrNull { it.type == android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION }
+            ?.root?.packageName?.toString() ?: "unknown"
 
     private fun waitFor(timeoutMs: Long, check: () -> Boolean): Boolean {
         val end = System.currentTimeMillis() + timeoutMs
@@ -218,7 +293,7 @@ class HiddenScreenLabActivity : Activity() {
         return c
     }
 
-    private fun runSuite(locked: Boolean, num: String, send: Boolean) {
+    private fun runSuite(locked: Boolean) {
         val a11y = AgentAccessibilityService.instance
         val bounds = getSystemService(WindowManager::class.java).currentWindowMetrics.bounds
         val w = bounds.width(); val h = bounds.height(); val dpi = resources.displayMetrics.densityDpi
@@ -258,19 +333,15 @@ class HiddenScreenLabActivity : Activity() {
         // app-owned private displays need no extra permission but may be invisible to accessibility.
         var displayId = -1
         var appDisplay: VirtualDisplay? = null
-        val base = HiddenScreen.FLAG_PUBLIC or HiddenScreen.FLAG_OWN_CONTENT_ONLY or HiddenScreen.FLAG_SUPPORTS_TOUCH or
-            HiddenScreen.FLAG_ROTATES_WITH_CONTENT or HiddenScreen.FLAG_DESTROY_CONTENT_ON_REMOVAL
         val attempts = listOf(
-            "public+trusted+always-unlocked" to (base or HiddenScreen.FLAG_TRUSTED or HiddenScreen.FLAG_OWN_DISPLAY_GROUP or
-                HiddenScreen.FLAG_ALWAYS_UNLOCKED or HiddenScreen.FLAG_TOUCH_FEEDBACK_DISABLED),
-            "public+trusted" to (base or HiddenScreen.FLAG_TRUSTED or HiddenScreen.FLAG_OWN_DISPLAY_GROUP),
-            "public" to base,
+            "public+trusted" to HiddenScreen.isolatedFlags,
+            "public" to HiddenScreen.BASE_FLAGS,
         )
         if (!check("2 create hidden screen") {
                 val tried = mutableListOf<String>()
                 for ((label, flags) in attempts) {
                     val id = hidden.shell!!.createDisplay("agent-hidden", w, h, dpi, reader.surface, flags)
-                    if (id >= 0) { displayId = id; return@check "as shell, $label, display $id (tried: ${tried.joinToString().ifEmpty { "none" }})" }
+                    if (id > Display.DEFAULT_DISPLAY) { displayId = id; return@check "as shell, $label, display $id (tried: ${tried.joinToString().ifEmpty { "none" }})" }
                     tried += "$label: ${hidden.shell!!.lastError()}"
                 }
                 appDisplay = hidden.createPrivateDisplay(w, h, dpi, reader.surface,
@@ -278,7 +349,10 @@ class HiddenScreenLabActivity : Activity() {
                     ?: throw Fail("all failed: ${tried.joinToString(" | ")}")
                 displayId = appDisplay!!.display.displayId
                 "app-owned private display $displayId (shell failed: ${tried.joinToString(" | ")})"
-            }) return
+            }) {
+            reader.close()
+            return
+        }
 
         try {
             val mainBefore = mainScreenPackage()
@@ -318,38 +392,9 @@ class HiddenScreenLabActivity : Activity() {
                 "back key delivered"
             }
 
-            if (wa != null && num.length >= 8) {
-                val text = "Android Agent hidden screen test ${System.currentTimeMillis() % 10000}"
-                var sendNode: AccessibilityNodeInfo? = null
-                check("9 open a WhatsApp chat on hidden screen") {
-                    val s = a11y ?: throw Fail("screen control is off")
-                    val url = "https://api.whatsapp.com/send?phone=$num&text=" + Uri.encode(text)
-                    val (code, out) = hidden.start(displayId, "-a android.intent.action.VIEW -d '$url' -p $wa")
-                    if (code != 0 || out.contains("Error")) throw Fail(out.take(200))
-                    if (!waitFor(8000) { sendNode = s.findClickable(listOf("send", "send_btn"), listOf("Send"), displayId); sendNode != null }) {
-                        throw Fail("send button not found; screen: " + s.readScreen(600, displayId).replace('\n', ' '))
-                    }
-                    deviceState()
-                }
-                if (send && sendNode != null) {
-                    check("10 send message from hidden screen") {
-                        if (!sendNode!!.performAction(AccessibilityNodeInfo.ACTION_CLICK)) throw Fail("tap failed")
-                        Thread.sleep(1500)
-                        val screen = a11y!!.readScreen(4000, displayId)
-                        if (!screen.contains(text.takeLast(4))) throw Fail("sent message not visible on hidden screen")
-                        "message visible in chat · ${deviceState()}"
-                    }
-                } else line("SKIP  10 send message (tick 'Really send' to test)")
-                check("11 your screen still didn't change") {
-                    val now = mainScreenPackage()
-                    if (now != mainBefore) throw Fail("main screen went from $mainBefore to $now")
-                    "still $now"
-                }
-            } else line("SKIP  9-11 WhatsApp chat (enter your number to test)")
-
             for ((label, pkg) in listOf("Instagram" to "com.instagram.android", "Spotify" to "com.spotify.music", "YouTube" to "com.google.android.youtube")) {
                 val launch = packageManager.getLaunchIntentForPackage(pkg) ?: run { line("SKIP  $label not installed"); continue }
-                check("12 $label on hidden screen") {
+                check("9 $label on hidden screen") {
                     val s = a11y ?: throw Fail("screen control is off")
                     val (code, out) = hidden.start(displayId, "-n ${launch.component!!.flattenToShortString()}")
                     if (code != 0 || out.contains("Error")) throw Fail(out.take(200))
@@ -360,7 +405,7 @@ class HiddenScreenLabActivity : Activity() {
                 }
             }
         } finally {
-            check("13 close hidden screen") {
+            check("10 close hidden screen") {
                 if (appDisplay != null) appDisplay!!.release() else hidden.shell?.releaseDisplay(displayId)
                 Thread.sleep(1500)
                 "main screen now shows ${mainScreenPackage()} (should not be WhatsApp or the test apps)"
