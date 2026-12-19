@@ -157,7 +157,7 @@ class ChatGptAuth(context: Context) {
         val html = """<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
             |<title>Android Agent</title></head><body style="font-family:sans-serif;padding:32px">
             |<h2>${escapeHtml(message)}</h2>
-            |<p><a href="intent://signed-in#Intent;scheme=androidagent;package=app.androidagent;end"
+            |<p><a href="intent://signed-in#Intent;scheme=androidagent;package=${app.packageName};end"
             |style="font-size:18px">Return to Android Agent</a></p></body></html>""".trimMargin()
         val body = html.toByteArray()
         val status = if (code == 200) "200 OK" else "404 Not Found"

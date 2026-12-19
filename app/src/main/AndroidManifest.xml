@@ -21,6 +21,9 @@
     <uses-feature android:name="android.hardware.location" android:required="false" />
 
     <queries>
+        <package android:name="moe.shizuku.privileged.api" />
+        <package android:name="com.whatsapp" />
+        <package android:name="com.whatsapp.w4b" />
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />

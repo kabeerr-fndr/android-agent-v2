@@ -61,7 +61,7 @@ object LoopbackOAuth {
                         val target = c.getInputStream().bufferedReader().readLine()?.split(" ")?.getOrNull(1) ?: return@use
                         val uri = Uri.parse("http://127.0.0.1$target")
                         if (uri.path != path) {
-                            respond(c.getOutputStream(), "Not found")
+                            respond(c.getOutputStream(), "Not found", app.packageName)
                             return@use
                         }
                         val error = uri.getQueryParameter("error")
@@ -75,7 +75,7 @@ object LoopbackOAuth {
                             }
                         }
                         Log.i(TAG, "Callback handled: ${result ?: "ok"}")
-                        respond(c.getOutputStream(), result ?: "Connected. You can return to Android Agent.")
+                        respond(c.getOutputStream(), result ?: "Connected. You can return to Android Agent.", app.packageName)
                         stop(app)
                         onDone(result)
                         return@thread
@@ -117,11 +117,11 @@ object LoopbackOAuth {
         SignInService.stop(context)
     }
 
-    private fun respond(out: OutputStream, message: String) {
+    private fun respond(out: OutputStream, message: String, packageName: String) {
         val safe = message.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         val body = ("<!doctype html><html><head><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
             "<title>Android Agent</title></head><body style=\"font-family:sans-serif;padding:32px\"><h2>$safe</h2>" +
-            "<p><a href=\"intent://connected#Intent;scheme=androidagent;package=app.androidagent;end\" style=\"font-size:18px\">" +
+            "<p><a href=\"intent://connected#Intent;scheme=androidagent;package=$packageName;end\" style=\"font-size:18px\">" +
             "Return to Android Agent</a></p></body></html>").toByteArray()
         out.write(("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.size}\r\n" +
             "Connection: close\r\n\r\n").toByteArray())
