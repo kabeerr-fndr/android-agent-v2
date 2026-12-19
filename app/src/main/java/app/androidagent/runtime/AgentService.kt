@@ -29,9 +29,6 @@ class AgentService : Service() {
                 startForegroundSafely(Notifier.progress(this, AgentRuntime.CATCH_UP_REQUEST, "Starting"))
                 if (!AgentRuntime.get(this).submit(AgentRuntime.CATCH_UP_REQUEST)) stopSelf()
             }
-            ACTION_STOP -> {
-                AgentRuntime.get(this).stop()
-            }
             else -> {
                 val request = intent?.getStringExtra(EXTRA_REQUEST).orEmpty()
                 startForegroundSafely(Notifier.progress(this, request, intent?.getStringExtra(EXTRA_STATUS) ?: "Working"))
@@ -58,16 +55,15 @@ class AgentService : Service() {
     companion object {
         private const val TAG = "AgentService"
         const val ACTION_CATCH_UP = "app.androidagent.CATCH_UP"
-        const val ACTION_STOP = "app.androidagent.STOP"
         private const val EXTRA_REQUEST = "request"
         private const val EXTRA_STATUS = "status"
 
-        fun start(context: Context, request: String) {
-            try {
-                context.startForegroundService(Intent(context, AgentService::class.java).putExtra(EXTRA_REQUEST, request))
-            } catch (e: Exception) {
-                Log.w(TAG, "couldn't start", e)
-            }
+        fun start(context: Context, request: String, status: String = "Working"): Boolean = try {
+            context.startForegroundService(Intent(context, AgentService::class.java)
+                .putExtra(EXTRA_REQUEST, request).putExtra(EXTRA_STATUS, status)) != null
+        } catch (e: Exception) {
+            Log.w(TAG, "couldn't start", e)
+            false
         }
 
         /** Updates the progress notification without restarting the service. */
@@ -77,6 +73,7 @@ class AgentService : Service() {
 
         fun stop(context: Context) {
             context.stopService(Intent(context, AgentService::class.java))
+            context.getSystemService(android.app.NotificationManager::class.java).cancel(Notifier.PROGRESS_ID)
         }
     }
 }

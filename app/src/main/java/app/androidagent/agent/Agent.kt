@@ -10,6 +10,7 @@ import app.androidagent.routes.RouteRunner
 import app.androidagent.store.ActionStatus
 import app.androidagent.store.Store
 import app.androidagent.tools.Tool
+import app.androidagent.tools.ToolResult
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.ZonedDateTime
@@ -25,7 +26,7 @@ class Agent(
 ) {
     interface Listener {
         fun onStep(text: String)
-        fun onAnswer(text: String)
+        fun onAnswer(text: String, allowSpeech: Boolean = true)
         fun onError(text: String)
     }
 
@@ -78,12 +79,17 @@ class Agent(
         lastRequest = request
         recorder = RouteRecorder()
         store.startTask(taskId, request)
-        Log.i(TAG, "request: $request")
-        history += JSONObject().put("role", "user").put("content", request)
-        trimHistory()
-
         try {
             val available = tools()
+            val direct = DirectCommand.parse(request)
+            if (direct != null) {
+                val result = execute(taskId, direct.tool, direct.arguments().toString(), available, listener)
+                store.finishTask(taskId, "answered")
+                listener.onAnswer(result.output, allowSpeech = direct.tool != "call" || result.status != ActionStatus.DISPATCHED)
+                return
+            }
+            history += JSONObject().put("role", "user").put("content", request)
+            trimHistory()
             val schemas = available.map { it.schema() }
             for (step in 1..MAX_STEPS) {
                 if (cancelled) {
@@ -117,13 +123,28 @@ class Agent(
                     listener.onAnswer(final)
                     return
                 }
+                // A send or call consumes the approval once. Even a timeout may follow a successful dispatch.
+                var terminal: ToolResult? = null
+                var callDispatched = false
                 for (call in calls) {
                     if (cancelled) break
-                    val output = execute(taskId, call, available, listener)
+                    val name = call.optString("name")
+                    val output = if (terminal != null) "Skipped after a call or message request." else {
+                        val action = execute(taskId, name, call.optString("arguments", "{}"), available, listener)
+                        if (name == "call" || name == "whatsapp_message" || name == "reply_to_notification") terminal = action
+                        callDispatched = name == "call" && action.status == ActionStatus.DISPATCHED
+                        "[${action.status.name.lowercase()}] ${action.output}"
+                    }
                     history += JSONObject()
                         .put("type", "function_call_output")
                         .put("call_id", call.getString("call_id"))
                         .put("output", output)
+                }
+                if (terminal != null) {
+                    history += JSONObject().put("role", "assistant").put("content", terminal.output)
+                    store.finishTask(taskId, "answered")
+                    listener.onAnswer(terminal.output, allowSpeech = !callDispatched)
+                    return
                 }
             }
             store.finishTask(taskId, "step_limit")
@@ -135,46 +156,48 @@ class Agent(
         }
     }
 
-    private fun execute(taskId: String, call: JSONObject, available: List<Tool>, listener: Listener): String {
-        val name = call.optString("name")
-        val argsText = call.optString("arguments", "{}")
+    private fun execute(taskId: String, name: String, argsText: String, available: List<Tool>, listener: Listener): ToolResult {
         val tool = available.firstOrNull { it.name == name }
         val started = System.currentTimeMillis()
         if (tool == null) {
             store.logAction(taskId, name, argsText, ActionStatus.FAILED, "unknown tool", 0)
-            return "Unknown tool $name."
+            return ToolResult(ActionStatus.FAILED, "Unknown tool $name.")
         }
-        Log.i(TAG, "tool $name $argsText")
+        if (cancelled) return ToolResult(ActionStatus.DECLINED, "Stopped.")
         listener.onStep(describe(name, argsText))
         val args = try { JSONObject(argsText) } catch (_: Exception) { JSONObject() }
-        // If building the card fails, still ask with a plain card: a risky tool never runs unconfirmed.
-        val request = try { tool.confirm?.invoke(args) } catch (_: Exception) {
-            app.androidagent.confirm.ConfirmRequest("Allow ${describe(name, argsText)}?", argsText.take(500), "Allow")
+        val action = try { tool.prepare(args) } catch (e: Exception) {
+            val why = if (e is IllegalArgumentException && !e.message.isNullOrBlank()) e.message.orEmpty()
+                else "I couldn't check the action details. Please try again with the full request."
+            store.logAction(taskId, name, argsText, ActionStatus.FAILED, why, System.currentTimeMillis() - started)
+            return ToolResult(ActionStatus.FAILED, why)
         }
+        val request = action.confirmation
         if (request != null) {
             listener.onStep("Waiting for your OK")
             val answer = Confirmations.ask(request)
             if (answer != ConfirmResult.APPROVED) {
                 val why = when (answer) {
-                    ConfirmResult.DECLINED -> "The user said no. Don't do it or retry it; ask what they'd like instead."
-                    ConfirmResult.TIMED_OUT -> "The user didn't answer the confirmation, so it wasn't done. Tell them."
-                    else -> "Couldn't ask the user to confirm (screen control is off and the app isn't open), so it wasn't done."
+                    ConfirmResult.DECLINED -> "Cancelled."
+                    ConfirmResult.TIMED_OUT -> "Approval timed out. Nothing was done."
+                    else -> "I couldn't show the approval. Open Android Agent or enable notifications."
                 }
                 store.logAction(taskId, name, argsText, ActionStatus.DECLINED, answer.name.lowercase(), System.currentTimeMillis() - started)
-                return "[declined] $why"
+                return ToolResult(ActionStatus.DECLINED, why)
             }
         }
+        if (cancelled) return ToolResult(ActionStatus.DECLINED, "Stopped.")
         recorder.before(name, args)
         val result = try {
-            tool.run(args)
+            action.run()
         } catch (e: Exception) {
-            app.androidagent.tools.ToolResult(ActionStatus.FAILED, "Error: ${e.message}")
+            ToolResult(ActionStatus.FAILED, "Error: ${e.message}")
         }
         recorder.after(result.status)
-        Log.i(TAG, "result $name ${result.status}: ${result.output.take(300).replace('\n', ' ')}")
+        Log.i(TAG, "result $name ${result.status}")
         store.logAction(taskId, name, argsText, result.status, result.output.lineSequence().first(),
             System.currentTimeMillis() - started)
-        return "[${result.status.name.lowercase()}] ${result.output}"
+        return result
     }
 
     private fun describe(name: String, args: String): String {
@@ -236,7 +259,7 @@ class Agent(
             - To reply to a message: reply_to_notification with its reply key when there is one. For WhatsApp otherwise use whatsapp_message with the person's name (it replies through their notification when one is showing). For texts use send_sms.
             - If you need something from the user to continue, ask one short question as your answer. They can reply from the notification.
             - Prefer direct tools (set_alarm, set_timer, call, compose_sms, whatsapp_message, navigate, open_url, web_search, etc.) over screen control. They are faster and more reliable.
-            - For WhatsApp messages always use find_contact then whatsapp_message. Only fall back to screen control if that fails.
+            - For a phone call or new WhatsApp message, use call or whatsapp_message directly with the name exactly as spoken, or a number explicitly supplied by the user. Never guess a number. These tools resolve contacts, ask for approval, and end this turn. Ask for missing message text first. Never use screen controls, routes, or links to retry these actions.
             - When using screen control, don't give up after one tap: check the new screen, and if it isn't what you expected, press back and try another element.
             - For anything else, use open_app, then read the screen and use tap, type_text, scroll and press. Element ids change after every screen change, so use the ids from the latest screen text.
             - Tool results start with [verified], [dispatched], [failed] or [declined]. Dispatched means Android accepted it but the effect wasn't confirmed. If something failed, try another way once, then tell the user.

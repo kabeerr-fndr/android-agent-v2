@@ -2,6 +2,7 @@ package app.androidagent.confirm
 
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -57,8 +58,9 @@ object Confirmations {
     @Volatile var voice: ConfirmVoice? = null
     /** Speak and listen for the answer. On while the user is talking to the agent, off for typed requests. */
     @Volatile var voiceEnabled = false
-    private val pending = AtomicReference<CountDownLatch?>(null)
-    @Volatile private var cancelPending: (() -> Unit)? = null
+    @Volatile var notificationsOnly = false
+    @Volatile var cancelled: () -> Boolean = { false }
+    private val pending = AtomicReference<(() -> Unit)?>(null)
 
     /** The screen overlay from the accessibility service. Preferred: it shows over whatever app is open. */
     @Volatile var overlay: ConfirmHost? = null
@@ -72,61 +74,88 @@ object Confirmations {
     @Synchronized fun register(host: ConfirmHost) { hosts.remove(host); hosts.add(host) }
     @Synchronized fun unregister(host: ConfirmHost) { hosts.remove(host) }
     @Synchronized private fun currentHost(): ConfirmHost? =
-        (if (!userLooking()) notifications else hosts.lastOrNull() ?: overlay ?: notifications)?.takeIf { it.available }
+        (if (notificationsOnly || !userLooking()) notifications else hosts.lastOrNull() ?: overlay ?: notifications)?.takeIf { it.available }
 
     /** Blocks the calling (agent) thread until the user answers. Never call from the main thread. */
     fun ask(request: ConfirmRequest): ConfirmResult {
         check(Looper.myLooper() != Looper.getMainLooper()) { "Confirmations.ask blocks; call it off the main thread" }
         val host = currentHost() ?: return ConfirmResult.UNAVAILABLE
-        // Speak only when the question is on screen: never out loud from a pocket.
-        val speak = voiceEnabled && host !== notifications
+        val deadline = SystemClock.elapsedRealtime() + TimeUnit.SECONDS.toMillis(host.timeoutSeconds)
         val latch = CountDownLatch(1)
         val result = AtomicReference<ConfirmResult?>(null)
         val handle = ConfirmHost.Handle()
+        var speaker: ConfirmVoice? = null
         fun finish(r: ConfirmResult) {
             if (!result.compareAndSet(null, r)) return // the first answer wins
-            latch.countDown()
+            // Queue cleanup before the agent can post its next question.
             main.post {
-                voice?.stop()
+                speaker?.stop()
                 handle.onDismiss?.invoke()
             }
+            latch.countDown()
         }
-        pending.set(latch)
-        cancelPending = { finish(ConfirmResult.DECLINED) }
-        main.post {
-            host.show(request, { ok -> finish(if (ok) ConfirmResult.APPROVED else ConfirmResult.DECLINED) }, handle)
-            if (speak) voice?.ask("${request.title} Say yes or no.") { ok ->
-                finish(if (ok) ConfirmResult.APPROVED else ConfirmResult.DECLINED)
+        fun answer(ok: Boolean) {
+            finish(when {
+                !ok || cancelled() -> ConfirmResult.DECLINED
+                SystemClock.elapsedRealtime() >= deadline -> ConfirmResult.TIMED_OUT
+                !userLooking() -> ConfirmResult.UNAVAILABLE
+                else -> ConfirmResult.APPROVED
+            })
+        }
+        val decline = { finish(ConfirmResult.DECLINED) }
+        if (!pending.compareAndSet(null, decline)) return ConfirmResult.UNAVAILABLE
+        try {
+            main.post {
+                if (result.get() != null) return@post
+                if (cancelled()) return@post decline()
+                try {
+                    if (!host.available || (host !== notifications && host !== currentHost())) {
+                        return@post finish(ConfirmResult.UNAVAILABLE)
+                    }
+                    host.show(request, ::answer, handle)
+                    if (result.get() == null && voiceEnabled && host !== notifications && userLooking()) {
+                        speaker = voice
+                        speaker?.ask("${request.title} Say yes or no.", ::answer)
+                    }
+                } catch (_: Exception) {
+                    finish(ConfirmResult.UNAVAILABLE)
+                }
             }
+            if (!latch.await(host.timeoutSeconds, TimeUnit.SECONDS)) finish(ConfirmResult.TIMED_OUT)
+        } catch (_: InterruptedException) {
+            decline()
+            Thread.currentThread().interrupt()
+        } finally {
+            pending.compareAndSet(decline, null)
         }
-        if (!latch.await(host.timeoutSeconds, TimeUnit.SECONDS)) finish(ConfirmResult.TIMED_OUT)
-        pending.set(null)
-        cancelPending = null
-        val answer = result.get() ?: ConfirmResult.TIMED_OUT
-        Log.i(TAG, "${request.title} -> $answer")
-        return answer
+        val outcome = result.get() ?: ConfirmResult.TIMED_OUT
+        Log.i(TAG, "Confirmation -> $outcome")
+        return outcome
     }
 
     /** Declines whatever is waiting, e.g. when the user stops the run. */
     fun cancel() {
-        cancelPending?.invoke()
+        pending.get()?.invoke()
     }
 
-    private val YES = setOf("yes", "yeah", "yep", "yup", "sure", "ok", "okay", "confirm", "do it", "go ahead", "send", "send it",
+    fun parseYesNo(spoken: String): Boolean? = SpokenApproval.parse(spoken)
+}
+
+internal object SpokenApproval {
+    private val YES = setOf("yes", "yes please", "yeah", "yep", "yup", "sure", "ok", "okay", "confirm", "do it", "go ahead", "send", "send it",
         "pay", "call", "haan", "han", "ha", "haa", "ji", "theek hai", "thik hai", "kar do", "bhej do", "correct", "right")
-    private val NO = setOf("no", "nope", "nah", "cancel", "stop", "don't", "dont", "do not", "wait", "nahi", "nahin", "mat",
+    private val NO = setOf("no", "nope", "nah", "cancel", "stop", "don't", "dont", "not", "wait", "nahi", "nahin", "mat",
         "ruko", "rehne do", "never mind", "nevermind")
 
     /** Parses a spoken answer. Null when it's neither a clear yes nor a clear no. */
-    fun parseYesNo(spoken: String): Boolean? {
-        val t = spoken.lowercase().replace(Regex("[^\\p{L}\\p{N}' ]"), " ").replace(Regex("\\s+"), " ").trim()
+    fun parse(spoken: String): Boolean? {
+        val t = spoken.lowercase().replace('’', '\'').replace(Regex("[^\\p{L}\\p{N}' ]"), " ").replace(Regex("\\s+"), " ").trim()
         if (t.isEmpty()) return null
         fun has(words: Set<String>) = words.any { w -> t == w || t.startsWith("$w ") || t.endsWith(" $w") || t.contains(" $w ") }
         val no = has(NO)
-        val yes = has(YES)
         return when {
             no -> false // "no, don't send" or "yes... no wait" both mean no
-            yes -> true
+            t in YES -> true // Never approve just because a longer sentence contains a command word.
             else -> null
         }
     }

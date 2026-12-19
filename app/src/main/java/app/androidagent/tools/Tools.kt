@@ -28,14 +28,28 @@ import java.time.format.DateTimeParseException
 /** Outcome of one tool call: what the model sees, and how the reliability log records it. */
 data class ToolResult(val status: ActionStatus, val output: String)
 
-class Tool(
+/** Keep the exact resolved recipient and content with the action the user sees. */
+class PreparedAction(val confirmation: ConfirmRequest?, val run: () -> ToolResult)
+
+class Tool private constructor(
     val name: String,
     val description: String,
     val parameters: JSONObject,
-    /** For risky actions: what to ask the user before [run]. Null (or a null result) means no confirmation. */
-    val confirm: ((JSONObject) -> ConfirmRequest?)? = null,
-    val run: (JSONObject) -> ToolResult,
+    val prepare: (JSONObject) -> PreparedAction,
 ) {
+    constructor(
+        name: String, description: String, parameters: JSONObject,
+        confirm: ((JSONObject) -> ConfirmRequest?)? = null,
+        run: (JSONObject) -> ToolResult,
+    ) : this(name, description, parameters, prepare = { args ->
+        PreparedAction(confirm?.invoke(args)) { run(args) }
+    })
+
+    companion object {
+        fun prepared(name: String, description: String, parameters: JSONObject, prepare: (JSONObject) -> PreparedAction) =
+            Tool(name, description, parameters, prepare = prepare)
+    }
+
     fun schema(): JSONObject = JSONObject()
         .put("type", "function")
         .put("name", name)
@@ -44,7 +58,7 @@ class Tool(
 }
 
 /** Builds a JSON-schema object: params("name" to str("desc"), ...). Every listed param is required. */
-private fun params(vararg props: Pair<String, JSONObject>, optional: Set<String> = emptySet()): JSONObject {
+internal fun params(vararg props: Pair<String, JSONObject>, optional: Set<String> = emptySet()): JSONObject {
     val p = JSONObject()
     props.forEach { (k, v) -> p.put(k, v) }
     return JSONObject().put("type", "object").put("properties", p)
@@ -52,9 +66,9 @@ private fun params(vararg props: Pair<String, JSONObject>, optional: Set<String>
         .put("additionalProperties", false)
 }
 
-private fun str(desc: String) = JSONObject().put("type", "string").put("description", desc)
+internal fun str(desc: String) = JSONObject().put("type", "string").put("description", desc)
 private fun int(desc: String) = JSONObject().put("type", "integer").put("description", desc)
-private fun bool(desc: String) = JSONObject().put("type", "boolean").put("description", desc)
+internal fun bool(desc: String) = JSONObject().put("type", "boolean").put("description", desc)
 private fun enumOf(desc: String, vararg values: String) =
     JSONObject().put("type", "string").put("description", desc).put("enum", JSONArray(values.toList()))
 
@@ -87,12 +101,7 @@ class PhoneTools(private val context: Context, private val store: Store) {
         Tool("find_contact", "Look up phone numbers and emails for a contact by name.",
             params("name" to str("Contact name or part of it"))) { a -> findContact(a.getString("name")) },
 
-        Tool("call", "Place a phone call. Use find_contact first if you only have a name.",
-            params("number" to str("Phone number"), "name" to str("Who is being called, if known"), optional = setOf("name")),
-            confirm = { a ->
-                val who = a.optString("name").takeIf { it.isNotBlank() }
-                ConfirmRequest("Call ${who ?: a.getString("number")}?", listOfNotNull(who, a.getString("number")).joinToString("\n"), "Call")
-            }) { a -> call(a.getString("number")) },
+        VoiceCalls(context).tool(),
 
         Tool("compose_sms", "Open the messaging app with a text message filled in. The user, or a tap on the send button, sends it.",
             params("number" to str("Phone number"), "body" to str("Message text"))) { a ->
@@ -100,20 +109,7 @@ class PhoneTools(private val context: Context, private val store: Store) {
                 .putExtra("sms_body", a.getString("body")), "Message composer opened.", expectUi = true)
         },
 
-        Tool("whatsapp_message",
-            "Send a WhatsApp message to a phone number. Opens the chat with the text filled in, and taps Send when send is true. " +
-                "Use find_contact first to get the number. Much more reliable than navigating WhatsApp by screen.",
-            params("number" to str("Phone number, with country code if known"), "text" to str("Message text"),
-                "send" to bool("true to send it, false to only fill it in"),
-                "name" to str("Recipient's name, if known"), optional = setOf("name")),
-            confirm = { a ->
-                if (!a.getBoolean("send")) null else {
-                    val who = a.optString("name").takeIf { it.isNotBlank() } ?: a.getString("number")
-                    ConfirmRequest("Send a WhatsApp message to $who?", "\u201C${a.getString("text")}\u201D\n\nTo ${a.getString("number")}", "Send")
-                }
-            }) { a ->
-            whatsappMessage(a.getString("number"), a.getString("text"), a.getBoolean("send"), a.optString("name").takeIf { it.isNotBlank() })
-        },
+        WhatsAppMessages(context).tool(),
 
         Tool("compose_email", "Open the email app with a draft filled in.",
             params("to" to str("Recipient email"), "subject" to str("Subject"), "body" to str("Body"))) { a ->
@@ -182,19 +178,15 @@ class PhoneTools(private val context: Context, private val store: Store) {
                 a.optInt("hours", 24))
         },
 
-        Tool("reply_to_notification", "Reply to a message notification through its reply button, without opening the app. " +
+        Tool.prepared("reply_to_notification", "Reply to a message notification through its reply button, without opening the app. " +
             "Only works while the notification is still showing.",
-            params("key" to str("Notification key from read_notifications"), "text" to str("Reply text")),
-            confirm = { a ->
-                val n = store.notificationByKey(a.getString("key"))
-                ConfirmRequest("Reply to ${n?.title?.ifBlank { null } ?: "this message"}${n?.let { " on ${it.app}" }.orEmpty()}?",
-                    "\u201C${a.getString("text")}\u201D", "Send")
-            }) { a ->
-            val reader = NotificationReader.instance
-                ?: return@Tool ToolResult(ActionStatus.FAILED, NO_NOTIF)
-            val err = reader.reply(a.getString("key"), a.getString("text"))
-            if (err == null) ToolResult(ActionStatus.DISPATCHED, "Reply sent through the notification.")
-            else ToolResult(ActionStatus.FAILED, err)
+            params("key" to str("Notification key from read_notifications"), "text" to str("Reply text"))) { a ->
+            val n = requireNotNull(store.notificationByKey(a.getString("key"))) { "That notification is no longer available." }
+            val text = a.getString("text")
+            require(n.title.isNotBlank() && text.isNotBlank()) { "I need a recipient and a message to reply." }
+            PreparedAction(ConfirmRequest("Reply to ${n.title} on ${n.app}?", "“$text”", "Send")) {
+                NotificationReader.instance?.reply(n, text) ?: ToolResult(ActionStatus.FAILED, NO_NOTIF)
+            }
         },
 
         Tool("get_location", "Get the phone's current location and address.", params()) { _ -> location() },
@@ -315,63 +307,6 @@ class PhoneTools(private val context: Context, private val store: Store) {
         }
     }
 
-    /** Digits with country code, as WhatsApp links expect. */
-    private fun internationalDigits(number: String): String {
-        val trimmed = number.trim()
-        var digits = trimmed.filter { it.isDigit() }
-        if (trimmed.startsWith("+")) return digits
-        if (digits.startsWith("00")) return digits.drop(2)
-        val iso = (context.getSystemService(android.telephony.TelephonyManager::class.java)?.networkCountryIso
-            ?.takeIf { it.isNotBlank() } ?: java.util.Locale.getDefault().country).lowercase()
-        val code = COUNTRY_CODES[iso] ?: return digits
-        if (digits.startsWith("0")) digits = digits.drop(1)
-        return if (digits.startsWith(code) && digits.length > 10) digits else code + digits
-    }
-
-    private fun whatsappMessage(number: String, text: String, send: Boolean, name: String?): ToolResult {
-        val pkg = listOf("com.whatsapp", "com.whatsapp.w4b").firstOrNull {
-            context.packageManager.getLaunchIntentForPackage(it) != null
-        } ?: return ToolResult(ActionStatus.FAILED, "WhatsApp isn't installed.")
-        val digits = internationalDigits(number)
-        // Background path first: reply through their notification if one is showing. WhatsApp never opens.
-        if (send && !name.isNullOrBlank()) {
-            val reader = NotificationReader.instance
-            val key = reader?.findReplyable(setOf("com.whatsapp", "com.whatsapp.w4b"), name)
-            if (reader != null && key != null && reader.reply(key, text) == null) {
-                return ToolResult(ActionStatus.DISPATCHED, "Sent to $name in the background, through their WhatsApp notification.")
-            }
-        }
-        if (!BackgroundTools.awaitScreen(context)) return ToolResult(ActionStatus.FAILED, BackgroundTools.LOCKED)
-        val uri = Uri.parse("https://api.whatsapp.com/send?phone=$digits&text=" + Uri.encode(text))
-        try {
-            context.startActivity(Intent(Intent.ACTION_VIEW, uri).setPackage(pkg).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-        } catch (e: ActivityNotFoundException) {
-            return ToolResult(ActionStatus.FAILED, "WhatsApp couldn't open the chat.")
-        }
-        val s = a11y ?: return ToolResult(ActionStatus.DISPATCHED,
-            "Opened the WhatsApp chat with +$digits and the message filled in. Screen control is off, so the user has to tap Send.")
-        var sendButton: android.view.accessibility.AccessibilityNodeInfo? = null
-        val deadline = System.currentTimeMillis() + 6000
-        while (System.currentTimeMillis() < deadline) {
-            s.awaitSettle(800)
-            sendButton = s.findClickable(listOf("send", "send_btn"), listOf("Send"))
-            if (sendButton != null) break
-        }
-        if (sendButton == null) {
-            return ToolResult(ActionStatus.FAILED,
-                "The WhatsApp chat didn't open as expected (it may be locked, or +$digits isn't on WhatsApp). Screen now:\n" + s.readScreen())
-        }
-        if (!send) return ToolResult(ActionStatus.VERIFIED, "WhatsApp chat with +$digits is open with the message filled in, not sent.")
-        if (!sendButton.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)) {
-            return ToolResult(ActionStatus.FAILED, "Couldn't tap Send. Screen now:\n" + s.readScreen())
-        }
-        s.awaitSettle(1500)
-        val screen = s.readScreen()
-        val stillFilled = screen.contains(text.take(40)) && s.findClickable(listOf("send", "send_btn"), listOf("Send")) != null &&
-            screen.lines().any { it.contains("#entry") && it.contains(text.take(20)) }
-        return if (stillFilled) ToolResult(ActionStatus.DISPATCHED, "Tapped Send, but the text is still in the box. Screen now:\n$screen")
-        else ToolResult(ActionStatus.VERIFIED, "Sent the WhatsApp message to +$digits.")
-    }
 
     private fun findContact(name: String): ToolResult {
         if (context.checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) {
@@ -392,12 +327,6 @@ class PhoneTools(private val context: Context, private val store: Store) {
         return ToolResult(ActionStatus.VERIFIED, out.entries.take(10).joinToString("\n") { "${it.key}: ${it.value.joinToString(", ")}" })
     }
 
-    private fun call(number: String): ToolResult {
-        val canCall = context.checkSelfPermission(Manifest.permission.CALL_PHONE) == PackageManager.PERMISSION_GRANTED
-        val action = if (canCall) Intent.ACTION_CALL else Intent.ACTION_DIAL
-        return startIntent(Intent(action, Uri.parse("tel:" + Uri.encode(number))),
-            if (canCall) "Calling $number." else "Dialer opened with $number (call permission not granted).", expectUi = true)
-    }
 
     private fun localMillis(s: String): Long? = try {
         LocalDateTime.parse(s.trim().removeSuffix("Z")).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
@@ -705,11 +634,6 @@ class PhoneTools(private val context: Context, private val store: Store) {
                 (app?.let { " in $it" } ?: "") + ".", word.replaceFirstChar { it.uppercase() })
         }
 
-        private val COUNTRY_CODES = mapOf(
-            "in" to "91", "us" to "1", "ca" to "1", "gb" to "44", "au" to "61", "ae" to "971", "sg" to "65",
-            "de" to "49", "fr" to "33", "it" to "39", "es" to "34", "nl" to "31", "br" to "55", "id" to "62",
-            "th" to "66", "my" to "60", "pk" to "92", "bd" to "880", "np" to "977", "lk" to "94", "sa" to "966",
-        )
         const val NO_NOTIF = "Notification access is off. Ask the user to turn it on for Android Agent from the app's setup card."
         const val NO_A11Y = "Screen control is off. Ask the user to turn on 'Android Agent actions' in Accessibility settings."
     }
